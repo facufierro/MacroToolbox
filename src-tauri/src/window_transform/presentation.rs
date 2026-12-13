@@ -3,7 +3,9 @@ use super::{
 };
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use winapi::shared::windef::{HDC, HWND, RECT};
+use winapi::shared::minwindef::HRGN;
+use winapi::shared::windef::{HDC, HGDIOBJ, HWND, RECT};
+use winapi::um::wingdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF};
 use winapi::um::winuser::*;
 
 #[repr(C)]
@@ -102,19 +104,29 @@ unsafe extern "system" fn background_proc(
     }
 }
 
-// The presentation thread owns the native scaler, windows and input lease. The game retains
-// its render surface and receives native keyboard, raw mouse and normal mouse input.
-pub(super) struct FitView {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ViewMode {
+    Fit,
+    CoverFrame,
+}
+
+// The presentation thread owns the native scaler, windows and optional input lease.
+pub(super) struct WindowView {
     stop: mpsc::Sender<()>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl FitView {
-    pub(super) fn new(target: isize, process_id: u32, thread_id: u32) -> Result<Self, String> {
+impl WindowView {
+    pub(super) fn new(
+        target: isize,
+        process_id: u32,
+        thread_id: u32,
+        mode: ViewMode,
+    ) -> Result<Self, String> {
         let (ready, initialized) = mpsc::sync_channel(1);
         let (stop, stopped) = mpsc::channel();
         let thread = std::thread::Builder::new()
-            .name("window-fit-presentation".into())
+            .name("window-presentation".into())
             .spawn(move || {
                 let _dpi = match PhysicalCoordinates::enter() {
                     Ok(dpi) => dpi,
@@ -123,7 +135,7 @@ impl FitView {
                         return;
                     }
                 };
-                match Presentation::create(target as HWND) {
+                match Presentation::create(target as HWND, mode) {
                     Ok(mut view) => {
                         if ready.send(Ok(())).is_ok() {
                             if let Err(error) =
@@ -138,7 +150,7 @@ impl FitView {
                     }
                 }
             })
-            .map_err(|error| format!("Failed to start fitted image presentation: {error}"))?;
+            .map_err(|error| format!("Failed to start window presentation: {error}"))?;
         match initialized.recv() {
             Ok(Ok(())) => Ok(Self {
                 stop,
@@ -148,7 +160,9 @@ impl FitView {
                 let _ = thread.join();
                 match result {
                     Ok(Err(error)) => Err(error),
-                    Err(error) => Err(format!("Fitted image initialization failed: {error}")),
+                    Err(error) => Err(format!(
+                        "Window presentation initialization failed: {error}"
+                    )),
                     _ => unreachable!(),
                 }
             }
@@ -156,7 +170,7 @@ impl FitView {
     }
 }
 
-impl Drop for FitView {
+impl Drop for WindowView {
     fn drop(&mut self) {
         let _ = self.stop.send(());
         if let Some(thread) = self.thread.take() {
@@ -168,13 +182,35 @@ impl Drop for FitView {
 #[derive(Clone, Copy)]
 struct Layout {
     source: RECT,
-    monitor: RECT,
+    backdrop: RECT,
     image: RECT,
 }
 
 impl Layout {
-    unsafe fn for_window(target: HWND) -> Result<Self, String> {
+    unsafe fn for_window(target: HWND, mode: ViewMode) -> Result<Self, String> {
         let source = client_bounds(target)?;
+        if mode == ViewMode::CoverFrame {
+            let mut outer: RECT = std::mem::zeroed();
+            if GetWindowRect(target, &mut outer) == 0 {
+                return Err(windows_error("read the frame bounds to cover"));
+            }
+            let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let backdrop = RECT {
+                left: outer.left.max(left),
+                top: outer.top.max(top),
+                right: outer.right.min(left + GetSystemMetrics(SM_CXVIRTUALSCREEN)),
+                bottom: outer.bottom.min(top + GetSystemMetrics(SM_CYVIRTUALSCREEN)),
+            };
+            if IsRectEmpty(&backdrop) != 0 {
+                return Err("Move the game window onto a display before covering its frame".into());
+            }
+            return Ok(Self {
+                source,
+                backdrop,
+                image: backdrop,
+            });
+        }
         let monitor = monitor_bounds(target)?;
         let image = fitted_image_bounds(
             monitor,
@@ -182,25 +218,31 @@ impl Layout {
         )?;
         Ok(Self {
             source,
-            monitor,
+            backdrop: monitor,
             image,
         })
     }
 
-    fn transform(self) -> Transform {
+    fn transform(self, mode: ViewMode) -> Transform {
+        let source = self.capture_rect(mode);
         let scale = ((self.image.right - self.image.left) as f32
-            / (self.source.right - self.source.left) as f32)
-            .min(
-                (self.image.bottom - self.image.top) as f32
-                    / (self.source.bottom - self.source.top) as f32,
-            );
+            / (source.right - source.left) as f32)
+            .min((self.image.bottom - self.image.top) as f32 / (source.bottom - source.top) as f32);
         Transform {
             matrix: [[scale, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, 1.0]],
+        }
+    }
+
+    fn capture_rect(self, mode: ViewMode) -> RECT {
+        match mode {
+            ViewMode::Fit => self.source,
+            ViewMode::CoverFrame => self.backdrop,
         }
     }
 }
 
 struct Presentation {
+    mode: ViewMode,
     host: HWND,
     image: HWND,
     timer: usize,
@@ -209,13 +251,14 @@ struct Presentation {
 }
 
 impl Presentation {
-    fn create(target: HWND) -> Result<Self, String> {
+    fn create(target: HWND, mode: ViewMode) -> Result<Self, String> {
         unsafe {
-            let layout = Layout::for_window(target)?;
+            let layout = Layout::for_window(target, mode)?;
             if MagInitialize() == 0 {
-                return Err(windows_error("initialize fitted image scaling"));
+                return Err(windows_error("initialize window presentation"));
             }
             let mut view = Self {
+                mode,
                 host: std::ptr::null_mut(),
                 image: std::ptr::null_mut(),
                 timer: 0,
@@ -238,7 +281,7 @@ impl Presentation {
                 std::ptr::null_mut(),
             );
             if view.host.is_null() {
-                return Err(windows_error("create fitted image backdrop"));
+                return Err(windows_error("create window presentation backdrop"));
             }
             if SetWindowLongPtrW(
                 view.host,
@@ -250,15 +293,20 @@ impl Presentation {
             }
             remove_backdrop_frame(view.host)?;
             if SetLayeredWindowAttributes(view.host, 0, 255, LWA_ALPHA) == 0 {
-                return Err(windows_error("set fitted image opacity"));
+                return Err(windows_error("set window presentation opacity"));
             }
             let class: Vec<u16> = "Magnifier\0".encode_utf16().collect();
             const MS_SHOWMAGNIFIEDCURSOR: u32 = 1;
+            let cursor_style = if mode == ViewMode::Fit {
+                MS_SHOWMAGNIFIEDCURSOR
+            } else {
+                0
+            };
             view.image = CreateWindowExW(
                 0,
                 class.as_ptr(),
                 std::ptr::null(),
-                WS_CHILD | WS_VISIBLE | MS_SHOWMAGNIFIEDCURSOR,
+                WS_CHILD | WS_VISIBLE | cursor_style,
                 0,
                 0,
                 0,
@@ -269,11 +317,20 @@ impl Presentation {
                 std::ptr::null_mut(),
             );
             if view.image.is_null() {
-                return Err(windows_error("create fitted image scaler"));
+                return Err(windows_error("create window presentation control"));
             }
-            // Exclude the complete host, including its black background, from the source image.
+            // The frame cover reveals the desktop behind the game by excluding the game as
+            // well as the cover from the desktop sample. The client remains directly visible.
             const MW_FILTERMODE_EXCLUDE: u32 = 0;
-            if MagSetWindowFilterList(view.image, MW_FILTERMODE_EXCLUDE, 1, &view.host) == 0 {
+            let windows = [view.host, target];
+            let excluded = if mode == ViewMode::Fit { 1 } else { 2 };
+            if MagSetWindowFilterList(
+                view.image,
+                MW_FILTERMODE_EXCLUDE,
+                excluded,
+                windows.as_ptr(),
+            ) == 0
+            {
                 return Err(windows_error(
                     "exclude presentation from its captured image",
                 ));
@@ -282,41 +339,44 @@ impl Presentation {
             // A thread timer also wakes cleanup when the source and its owned HWNDs are destroyed.
             view.timer = SetTimer(std::ptr::null_mut(), 0, 8, None);
             if view.timer == 0 {
-                return Err(windows_error("start fitted image tracking"));
+                return Err(windows_error("start window presentation tracking"));
             }
             Ok(view)
         }
     }
 
     unsafe fn configure(&mut self, layout: Layout) -> Result<(), String> {
+        if self.mode == ViewMode::CoverFrame {
+            set_frame_region(self.host, layout.backdrop, layout.source)?;
+        }
         if SetWindowPos(
             self.host,
             std::ptr::null_mut(),
-            layout.monitor.left,
-            layout.monitor.top,
-            layout.monitor.right - layout.monitor.left,
-            layout.monitor.bottom - layout.monitor.top,
+            layout.backdrop.left,
+            layout.backdrop.top,
+            layout.backdrop.right - layout.backdrop.left,
+            layout.backdrop.bottom - layout.backdrop.top,
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         ) == 0
         {
-            return Err(windows_error("position fitted image backdrop"));
+            return Err(windows_error("position window presentation backdrop"));
         }
         if SetWindowPos(
             self.image,
             std::ptr::null_mut(),
-            layout.image.left - layout.monitor.left,
-            layout.image.top - layout.monitor.top,
+            layout.image.left - layout.backdrop.left,
+            layout.image.top - layout.backdrop.top,
             layout.image.right - layout.image.left,
             layout.image.bottom - layout.image.top,
             SWP_NOACTIVATE | SWP_NOZORDER,
         ) == 0
         {
-            return Err(windows_error("position fitted image"));
+            return Err(windows_error("position window presentation control"));
         }
-        if MagSetWindowTransform(self.image, &layout.transform()) == 0
-            || MagSetWindowSource(self.image, layout.source) == 0
+        if MagSetWindowTransform(self.image, &layout.transform(self.mode)) == 0
+            || MagSetWindowSource(self.image, layout.capture_rect(self.mode)) == 0
         {
-            return Err(windows_error("scale the game image"));
+            return Err(windows_error("configure the window presentation image"));
         }
         InvalidateRect(self.host, std::ptr::null(), 1);
         self.layout = layout;
@@ -357,8 +417,7 @@ impl Presentation {
     }
 
     unsafe fn update(&mut self, target: HWND) -> Result<(), String> {
-        // Owned dialogs retain their native placement/input. Scaling resumes when the game
-        // itself regains focus; a dialog must not be hidden behind the fitted image.
+        // Owned dialogs retain their native placement and input while they have focus.
         if GetAncestor(GetForegroundWindow(), GA_ROOT) != target
             || IsWindowVisible(target) == 0
             || IsIconic(target) != 0
@@ -367,17 +426,19 @@ impl Presentation {
             ShowWindow(self.host, SW_HIDE);
             return Ok(());
         }
-        let layout = Layout::for_window(target)?;
-        if !same_rect(layout.monitor, self.layout.monitor)
+        let layout = Layout::for_window(target, self.mode)?;
+        if !same_rect(layout.backdrop, self.layout.backdrop)
             || !same_rect(layout.source, self.layout.source)
         {
             self.input = None;
             self.configure(layout)?;
         }
-        if self.input.is_none() {
-            self.input = Some(InputLease::acquire(layout.source)?);
-        } else {
-            self.input.as_mut().unwrap().refresh(layout.source)?;
+        if self.mode == ViewMode::Fit {
+            if let Some(input) = &mut self.input {
+                input.refresh(layout.source)?;
+            } else {
+                self.input = Some(InputLease::acquire(layout.source)?);
+            }
         }
         if IsWindowVisible(self.host) == 0 {
             if SetWindowPos(
@@ -390,15 +451,59 @@ impl Presentation {
                 SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
             ) == 0
             {
-                return Err(windows_error("show fitted image"));
+                return Err(windows_error("show the window presentation"));
             }
         }
-        if MagSetWindowSource(self.image, layout.source) == 0 {
-            return Err(windows_error("refresh fitted image"));
+        if MagSetWindowSource(self.image, layout.capture_rect(self.mode)) == 0 {
+            return Err(windows_error("refresh the window presentation"));
         }
         InvalidateRect(self.image, std::ptr::null(), 0);
         Ok(())
     }
+}
+
+struct Region(HRGN);
+
+impl Region {
+    unsafe fn new(rect: RECT) -> Result<Self, String> {
+        let region = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
+        if region.is_null() {
+            return Err(windows_error("create the frame cover region"));
+        }
+        Ok(Self(region))
+    }
+}
+
+impl Drop for Region {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.0 as HGDIOBJ) };
+    }
+}
+
+unsafe fn set_frame_region(host: HWND, backdrop: RECT, client: RECT) -> Result<(), String> {
+    let outer = Region::new(RECT {
+        left: 0,
+        top: 0,
+        right: backdrop.right - backdrop.left,
+        bottom: backdrop.bottom - backdrop.top,
+    })?;
+    let transparent = Region::new(RECT {
+        left: client.left - backdrop.left,
+        top: client.top - backdrop.top,
+        right: client.right - backdrop.left,
+        bottom: client.bottom - backdrop.top,
+    })?;
+    if CombineRgn(outer.0, outer.0, transparent.0, RGN_DIFF) == 0 {
+        return Err(windows_error(
+            "exclude the game client from the frame cover",
+        ));
+    }
+    if SetWindowRgn(host, outer.0, 1) == 0 {
+        return Err(windows_error("clip the cover to the game frame"));
+    }
+    // Windows owns the region after SetWindowRgn succeeds.
+    std::mem::forget(outer);
+    Ok(())
 }
 
 impl Drop for Presentation {
@@ -498,6 +603,12 @@ mod tests {
     extern "system" {
         fn MagGetWindowSource(hwnd: HWND, source: *mut RECT) -> i32;
         fn MagGetWindowTransform(hwnd: HWND, transform: *mut Transform) -> i32;
+        fn MagGetWindowFilterList(
+            hwnd: HWND,
+            mode: *mut u32,
+            count: i32,
+            windows: *mut HWND,
+        ) -> i32;
     }
 
     #[link(name = "dwmapi")]
@@ -514,9 +625,9 @@ mod tests {
     fn backdrop_covers_monitor_edges_without_a_frame_or_rounded_corners() {
         let _dpi = PhysicalCoordinates::enter().unwrap();
         let source = super::super::tests::TestWindow::new();
-        let mut view = Presentation::create(source.0).unwrap();
+        let mut view = Presentation::create(source.0, ViewMode::Fit).unwrap();
         for monitor in [
-            view.layout.monitor,
+            view.layout.backdrop,
             RECT {
                 left: -1920,
                 top: -200,
@@ -531,7 +642,7 @@ mod tests {
             },
         ] {
             let layout = Layout {
-                monitor,
+                backdrop: monitor,
                 image: fitted_image_bounds(monitor, (800, 600)).unwrap(),
                 source: view.layout.source,
             };
@@ -572,7 +683,7 @@ mod tests {
         let _dpi = PhysicalCoordinates::enter().unwrap();
         let source = super::super::tests::TestWindow::new();
         let before = unsafe { client_bounds(source.0).unwrap() };
-        let view = Presentation::create(source.0).unwrap();
+        let view = Presentation::create(source.0, ViewMode::Fit).unwrap();
         let mut captured: RECT = unsafe { std::mem::zeroed() };
         let mut transform: Transform = unsafe { std::mem::zeroed() };
         unsafe {
@@ -584,7 +695,7 @@ mod tests {
             unsafe { client_bounds(source.0).unwrap() },
             before
         ));
-        let scale = view.layout.transform().matrix[0][0];
+        let scale = view.layout.transform(ViewMode::Fit).matrix[0][0];
         assert_eq!(transform.matrix[0][0], scale);
         assert_eq!(transform.matrix[1][1], scale);
         let mut image: RECT = unsafe { std::mem::zeroed() };
@@ -600,9 +711,45 @@ mod tests {
             view.layout.image.bottom - view.layout.image.top
         );
         assert!(
-            image.right == view.layout.monitor.right - view.layout.monitor.left
-                || image.bottom == view.layout.monitor.bottom - view.layout.monitor.top
+            image.right == view.layout.backdrop.right - view.layout.backdrop.left
+                || image.bottom == view.layout.backdrop.bottom - view.layout.backdrop.top
         );
+    }
+
+    #[test]
+    fn frame_cover_keeps_the_game_client_outside_its_window_region() {
+        use winapi::um::wingdi::PtInRegion;
+
+        let _dpi = PhysicalCoordinates::enter().unwrap();
+        let game = super::super::tests::TestWindow::new();
+        let view = Presentation::create(game.0, ViewMode::CoverFrame).unwrap();
+        let region = unsafe { Region::new(std::mem::zeroed()).unwrap() };
+        let client = view.layout.source;
+        let backdrop = view.layout.backdrop;
+        let x = client.left - backdrop.left;
+        let y = client.top - backdrop.top;
+
+        unsafe {
+            assert_ne!(GetWindowRgn(view.host, region.0), 0);
+            assert_ne!(PtInRegion(region.0, x, y - 1), 0);
+            assert_eq!(PtInRegion(region.0, x, y), 0);
+            assert!(same_rect(client_bounds(game.0).unwrap(), client));
+
+            let mut captured = std::mem::zeroed();
+            assert_ne!(MagGetWindowSource(view.image, &mut captured), 0);
+            assert!(same_rect(captured, backdrop));
+
+            let mut filter_mode = u32::MAX;
+            let mut excluded = [std::ptr::null_mut(); 2];
+            assert_eq!(
+                MagGetWindowFilterList(view.image, &mut filter_mode, 2, excluded.as_mut_ptr()),
+                2
+            );
+            assert_eq!(filter_mode, 0);
+            assert!(excluded.contains(&game.0));
+            assert!(excluded.contains(&view.host));
+        }
+        assert!(view.input.is_none());
     }
 
     #[test]
