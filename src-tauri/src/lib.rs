@@ -1538,11 +1538,11 @@ fn toggle_window_transform(
         transforms.insert(key.clone(), WindowTransformState::capture(hwnd)?);
     }
     let saved = transforms.get_mut(&key).unwrap();
-    let enabled = saved.toggle(transform)?;
-    if !saved.is_active() {
+    let result = saved.toggle(transform);
+    if !saved.needs_restore() {
         transforms.remove(&key);
     }
-    Ok(enabled)
+    result
 }
 
 #[cfg(target_os = "windows")]

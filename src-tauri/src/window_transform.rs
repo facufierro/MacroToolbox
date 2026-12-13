@@ -1,9 +1,13 @@
 use winapi::shared::windef::{
-    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, HWND, POINT, RECT,
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_SYSTEM_AWARE,
+    DPI_AWARENESS_UNAWARE, HMONITOR, HWND, POINT, RECT,
 };
 use winapi::um::winuser::*;
 
 mod presentation;
+
+const FRAME_EX_STYLES: i32 =
+    (WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE) as i32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sizing {
@@ -67,7 +71,8 @@ pub struct WindowTransformState {
     placement: WINDOWPLACEMENT,
     original_client: RECT,
     mode: Mode,
-    presentation: Option<presentation::FitView>,
+    restore_pending: bool,
+    presentation: Option<presentation::WindowView>,
 }
 
 impl WindowTransformState {
@@ -100,6 +105,7 @@ impl WindowTransformState {
                     borderless: false,
                     sizing: Sizing::Original,
                 },
+                restore_pending: false,
                 presentation: None,
             })
         }
@@ -114,8 +120,8 @@ impl WindowTransformState {
         }
     }
 
-    pub fn is_active(&self) -> bool {
-        self.mode.borderless || self.mode.sizing != Sizing::Original
+    pub fn needs_restore(&self) -> bool {
+        self.restore_pending || self.mode.borderless || self.mode.sizing != Sizing::Original
     }
 
     pub fn toggle(&mut self, transform: WindowTransform) -> Result<bool, String> {
@@ -127,13 +133,16 @@ impl WindowTransformState {
         self.mode = self.mode.toggled(transform);
         if let Err(error) = self.apply() {
             self.mode = previous;
-            return match self.apply() {
+            let restored = self.apply();
+            self.restore_pending = restored.is_err();
+            return match restored {
                 Ok(()) => Err(error),
                 Err(restore_error) => Err(format!(
                     "{error}; restoring the previous state also failed: {restore_error}"
                 )),
             };
         }
+        self.restore_pending = false;
         Ok(self.mode.enabled(transform))
     }
 
@@ -153,19 +162,44 @@ impl WindowTransformState {
     fn apply(&mut self) -> Result<(), String> {
         // Stop presentation before touching its source or restoring another sizing mode.
         self.presentation = None;
+        let native = self.apply_layout(self.mode);
+        let needs_cover = self.mode.borderless && unsafe { has_native_frame(self.hwnd as HWND)? };
+        if needs_cover {
+            // The game maintained its own frame. Restore its native layout before masking the
+            // decoration so its client and input coordinates remain under the game's control.
+            self.apply_layout(Mode {
+                borderless: false,
+                ..self.mode
+            })?;
+        } else {
+            native?;
+        }
+        let view = match (self.mode.sizing, needs_cover) {
+            (Sizing::Fit, _) => Some(presentation::ViewMode::Fit),
+            (_, true) => Some(presentation::ViewMode::CoverFrame),
+            _ => None,
+        };
+        if let Some(view) = view {
+            self.presentation = Some(presentation::WindowView::new(
+                self.hwnd,
+                self.process_id,
+                self.thread_id,
+                view,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn apply_layout(&self, mode: Mode) -> Result<(), String> {
         unsafe {
             let hwnd = self.hwnd as HWND;
-            let style = if self.mode.borderless {
+            let style = if mode.borderless {
                 self.style & !(WS_OVERLAPPEDWINDOW as i32)
             } else {
                 self.style
             };
-            let ex_style = if self.mode.borderless {
-                self.ex_style
-                    & !((WS_EX_WINDOWEDGE
-                        | WS_EX_CLIENTEDGE
-                        | WS_EX_DLGMODALFRAME
-                        | WS_EX_STATICEDGE) as i32)
+            let ex_style = if mode.borderless {
+                self.ex_style & !FRAME_EX_STYLES
             } else {
                 self.ex_style
             };
@@ -175,7 +209,7 @@ impl WindowTransformState {
             set_window_style(hwnd, GWL_STYLE, style)?;
             set_window_style(hwnd, GWL_EXSTYLE, ex_style)?;
 
-            if self.mode.sizing == Sizing::Original && !self.mode.borderless {
+            if mode.sizing == Sizing::Original && !mode.borderless {
                 let mut placement = self.placement;
                 placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
                 if SetWindowPlacement(hwnd, &placement) == 0 {
@@ -196,7 +230,7 @@ impl WindowTransformState {
                 return Ok(());
             }
 
-            let client = match self.mode.sizing {
+            let client = match mode.sizing {
                 // Removing a frame must shrink the outer bounds, not enlarge the game's client.
                 // Reusing the saved outer placement here would change the render resolution.
                 Sizing::Original => self.original_client,
@@ -209,8 +243,7 @@ impl WindowTransformState {
                 )?,
                 Sizing::Stretch => monitor_bounds(hwnd)?,
             };
-            if self.mode.sizing != Sizing::Original && (IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0)
-            {
+            if mode.sizing != Sizing::Original && (IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0) {
                 let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
                 placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
                 if GetWindowPlacement(hwnd, &mut placement) == 0 {
@@ -232,15 +265,7 @@ impl WindowTransformState {
             {
                 return Err(windows_error("calculate the window frame"));
             }
-            resize_client(hwnd, client, outer)?;
-            if self.mode.sizing == Sizing::Fit {
-                self.presentation = Some(presentation::FitView::new(
-                    self.hwnd,
-                    self.process_id,
-                    self.thread_id,
-                )?);
-            }
-            Ok(())
+            resize_client(hwnd, client, outer)
         }
     }
 }
@@ -249,10 +274,13 @@ pub(super) struct PhysicalCoordinates(DPI_AWARENESS_CONTEXT);
 
 impl PhysicalCoordinates {
     pub(super) fn enter() -> Result<Self, String> {
-        let previous =
-            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        Self::enter_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    }
+
+    fn enter_context(context: DPI_AWARENESS_CONTEXT) -> Result<Self, String> {
+        let previous = unsafe { SetThreadDpiAwarenessContext(context) };
         if previous.is_null() {
-            Err(windows_error("set physical monitor coordinates"))
+            Err(windows_error("set the thread's DPI coordinate space"))
         } else {
             Ok(Self(previous))
         }
@@ -269,6 +297,18 @@ impl Drop for PhysicalCoordinates {
 
 fn windows_error(action: &str) -> String {
     format!("Failed to {action}: {}", std::io::Error::last_os_error())
+}
+
+unsafe fn has_native_frame(hwnd: HWND) -> Result<bool, String> {
+    let mut info: WINDOWINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<WINDOWINFO>() as u32;
+    if GetWindowInfo(hwnd, &mut info) == 0 {
+        return Err(windows_error("verify the updated window frame"));
+    }
+    let has_frame_style = info.dwStyle & (WS_CAPTION | WS_THICKFRAME) != 0
+        || info.dwExStyle & FRAME_EX_STYLES as u32 != 0;
+    // Custom windows can keep frame styles while sizing the client to the full window.
+    Ok(has_frame_style && EqualRect(&info.rcWindow, &info.rcClient) == 0)
 }
 
 unsafe fn set_window_style(hwnd: HWND, index: i32, value: i32) -> Result<(), String> {
@@ -289,15 +329,16 @@ unsafe fn set_window_style(hwnd: HWND, index: i32, value: i32) -> Result<(), Str
 }
 
 fn monitor_bounds(hwnd: HWND) -> Result<RECT, String> {
-    unsafe {
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor, &mut info) == 0 {
-            return Err(windows_error("read monitor bounds"));
-        }
-        Ok(info.rcMonitor)
+    unsafe { monitor_rect(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) }
+}
+
+unsafe fn monitor_rect(monitor: HMONITOR) -> Result<RECT, String> {
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(monitor, &mut info) == 0 {
+        return Err(windows_error("read monitor bounds"));
     }
+    Ok(info.rcMonitor)
 }
 
 fn centered_client_bounds(monitor: RECT, (width, height): (i32, i32)) -> Result<RECT, String> {
@@ -364,48 +405,93 @@ unsafe fn client_bounds(hwnd: HWND) -> Result<RECT, String> {
     })
 }
 
-unsafe fn resize_client(hwnd: HWND, requested: RECT, mut outer: RECT) -> Result<(), String> {
-    for attempt in 0..2 {
-        if SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            outer.left,
-            outer.top,
-            outer.right - outer.left,
-            outer.bottom - outer.top,
-            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
-        ) == 0
+unsafe fn set_window_bounds(hwnd: HWND, outer: RECT) -> Result<(), String> {
+    if SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
+        outer.left,
+        outer.top,
+        outer.right - outer.left,
+        outer.bottom - outer.top,
+        SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
+    ) == 0
+    {
+        return Err(windows_error("resize the target window"));
+    }
+    Ok(())
+}
+
+unsafe fn corrected_outer_bounds(
+    hwnd: HWND,
+    requested: RECT,
+    actual: RECT,
+) -> Result<RECT, String> {
+    let mut frame: RECT = std::mem::zeroed();
+    if GetWindowRect(hwnd, &mut frame) == 0 {
+        return Err(windows_error("read the resized window frame"));
+    }
+    Ok(RECT {
+        left: requested.left + (frame.left - actual.left),
+        top: requested.top + (frame.top - actual.top),
+        right: requested.right + (frame.right - actual.right),
+        bottom: requested.bottom + (frame.bottom - actual.bottom),
+    })
+}
+
+fn map_monitor_rect(rect: RECT, physical: RECT, logical: RECT) -> RECT {
+    let scale_x =
+        f64::from(logical.right - logical.left) / f64::from(physical.right - physical.left);
+    let scale_y =
+        f64::from(logical.bottom - logical.top) / f64::from(physical.bottom - physical.top);
+    let x = |point| logical.left + (f64::from(point - physical.left) * scale_x).round() as i32;
+    let y = |point| logical.top + (f64::from(point - physical.top) * scale_y).round() as i32;
+    RECT {
+        left: x(rect.left),
+        top: y(rect.top),
+        right: x(rect.right),
+        bottom: y(rect.bottom),
+    }
+}
+
+unsafe fn resize_client(hwnd: HWND, requested: RECT, outer: RECT) -> Result<(), String> {
+    set_window_bounds(hwnd, outer)?;
+    let actual = client_bounds(hwnd)?;
+    if EqualRect(&requested, &actual) != 0 {
+        return Ok(());
+    }
+
+    // Custom chrome, scrollbars and wrapped menus can have different insets from the style.
+    set_window_bounds(hwnd, corrected_outer_bounds(hwnd, requested, actual)?)?;
+    let mut actual = client_bounds(hwnd)?;
+    if EqualRect(&requested, &actual) != 0 {
+        return Ok(());
+    }
+
+    let context = GetWindowDpiAwarenessContext(hwnd);
+    if matches!(
+        GetAwarenessFromDpiAwarenessContext(context),
+        DPI_AWARENESS_UNAWARE | DPI_AWARENESS_SYSTEM_AWARE
+    ) {
+        let outer = corrected_outer_bounds(hwnd, requested, actual)?;
+        let monitor = MonitorFromRect(&requested, MONITOR_DEFAULTTONEAREST);
+        let physical = monitor_rect(monitor)?;
         {
-            return Err(windows_error("resize the target window"));
+            // An unaware or system-aware window can acquire the neighboring monitor's scale
+            // when only its frame crosses the seam. Map the entire frame using the client's
+            // destination monitor and place it in the window's own DPI context.
+            let _target_coordinates = PhysicalCoordinates::enter_context(context)?;
+            let logical = monitor_rect(monitor)?;
+            set_window_bounds(hwnd, map_monitor_rect(outer, physical, logical))?;
         }
-        let actual = client_bounds(hwnd)?;
-        if actual.left == requested.left
-            && actual.top == requested.top
-            && actual.right == requested.right
-            && actual.bottom == requested.bottom
-        {
+        actual = client_bounds(hwnd)?;
+        if EqualRect(&requested, &actual) != 0 {
             return Ok(());
         }
-        if attempt == 0 {
-            // Custom chrome, scrollbars, wrapped menus and legacy DPI virtualization can differ
-            // from AdjustWindowRectExForDpi. Correct from actual screen-space client insets once.
-            let mut frame: RECT = std::mem::zeroed();
-            if GetWindowRect(hwnd, &mut frame) == 0 {
-                return Err(windows_error("read the resized window frame"));
-            }
-            outer = RECT {
-                left: requested.left - (actual.left - frame.left),
-                top: requested.top - (actual.top - frame.top),
-                right: requested.right + (frame.right - actual.right),
-                bottom: requested.bottom + (frame.bottom - actual.bottom),
-            };
-        } else {
-            return Err(format!("The target app refused the requested client bounds ({}x{}, got {}x{}). Use windowed mode and check whether the app supports resizing.",
-                requested.right - requested.left, requested.bottom - requested.top,
-                actual.right - actual.left, actual.bottom - actual.top));
-        }
     }
-    unreachable!()
+
+    Err(format!("The target app refused the requested client bounds ({}x{}, got {}x{}). Use windowed mode and check whether the app supports resizing.",
+        requested.right - requested.left, requested.bottom - requested.top,
+        actual.right - actual.left, actual.bottom - actual.top))
 }
 
 #[cfg(test)]
@@ -423,6 +509,24 @@ mod tests {
 
     fn coordinates(rect: RECT) -> (i32, i32, i32, i32) {
         (rect.left, rect.top, rect.right, rect.bottom)
+    }
+
+    #[test]
+    fn frame_edges_use_the_same_monitor_coordinate_space_as_the_client() {
+        let primary = rect(0, 0, 1920, 1080);
+        let frame = rect(-8, -31, 1936, 1119);
+        assert_eq!(
+            coordinates(map_monitor_rect(frame, primary, primary)),
+            coordinates(frame)
+        );
+
+        let physical = rect(-2560, 0, 2560, 1600);
+        let logical = rect(-2560, 0, 1707, 1067);
+        let frame = rect(-2572, -48, 2584, 1660);
+        assert_eq!(
+            coordinates(map_monitor_rect(frame, physical, logical)),
+            (-2568, -32, -845, 1075)
+        );
     }
 
     #[test]
@@ -550,6 +654,7 @@ mod tests {
         let original_style = saved.style;
 
         assert!(saved.toggle(WindowTransform::Borderless).unwrap());
+        assert!(saved.presentation.is_none());
         assert_eq!(
             coordinates(unsafe { client_bounds(window.0).unwrap() }),
             coordinates(original)
@@ -567,6 +672,60 @@ mod tests {
             unsafe { GetWindowLongW(window.0, GWL_STYLE) },
             original_style
         );
+    }
+
+    #[test]
+    fn borderless_covers_the_frame_when_the_app_puts_it_back() {
+        unsafe extern "system" fn keep_frame(
+            hwnd: HWND,
+            message: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize {
+            if message == WM_WINDOWPOSCHANGED {
+                let style = GetWindowLongW(hwnd, GWL_STYLE);
+                if style & WS_CAPTION as i32 == 0 {
+                    SetWindowLongW(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW as i32);
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+
+        let _dpi = PhysicalCoordinates::enter().unwrap();
+        let window = TestWindow::new();
+        let original = unsafe { client_bounds(window.0).unwrap() };
+        let mut saved = window.capture_transform();
+        let previous_proc =
+            unsafe { SetWindowLongPtrW(window.0, GWLP_WNDPROC, keep_frame as *const () as isize) };
+        assert_ne!(previous_proc, 0);
+
+        let result = saved.toggle(WindowTransform::Borderless);
+        unsafe { SetWindowLongPtrW(window.0, GWLP_WNDPROC, previous_proc) };
+
+        assert!(result.unwrap());
+        assert!(saved.presentation.is_some());
+        assert_eq!(
+            coordinates(unsafe { client_bounds(window.0).unwrap() }),
+            coordinates(original)
+        );
+        assert_eq!(unsafe { GetWindowLongW(window.0, GWL_STYLE) }, saved.style);
+        assert_eq!(
+            unsafe { GetWindowLongW(window.0, GWL_EXSTYLE) },
+            saved.ex_style
+        );
+
+        assert!(!saved.toggle(WindowTransform::Borderless).unwrap());
+        assert!(saved.presentation.is_none());
+        assert!(!saved.needs_restore());
     }
 
     #[test]
@@ -605,7 +764,7 @@ mod tests {
                 coordinates(unsafe { client_bounds(window.0).unwrap() }),
                 coordinates(original)
             );
-            assert!(!saved.is_active());
+            assert!(!saved.needs_restore());
         }
     }
 
@@ -631,6 +790,42 @@ mod tests {
             coordinates(centered)
         );
         assert!(!saved.toggle(WindowTransform::Fit).unwrap());
+        assert_eq!(
+            coordinates(unsafe { client_bounds(window.0).unwrap() }),
+            coordinates(original)
+        );
+    }
+
+    #[test]
+    fn stretch_fills_the_display_with_a_legacy_dpi_window() {
+        use winapi::shared::windef::DPI_AWARENESS_CONTEXT_UNAWARE;
+
+        let _dpi = PhysicalCoordinates::enter().unwrap();
+        let window = {
+            let _legacy =
+                PhysicalCoordinates::enter_context(DPI_AWARENESS_CONTEXT_UNAWARE).unwrap();
+            TestWindow::new()
+        };
+        let monitor = unsafe { MonitorFromWindow(window.0, MONITOR_DEFAULTTONEAREST) };
+        let physical = unsafe { monitor_rect(monitor).unwrap() };
+        let logical = {
+            let _legacy =
+                PhysicalCoordinates::enter_context(DPI_AWARENESS_CONTEXT_UNAWARE).unwrap();
+            unsafe { monitor_rect(monitor).unwrap() }
+        };
+        // A DPI-scaled window may be unable to represent a display's exact pixel bounds.
+        if coordinates(physical) != coordinates(logical) {
+            return;
+        }
+        let original = unsafe { client_bounds(window.0).unwrap() };
+        let mut saved = window.capture_transform();
+
+        assert!(saved.toggle(WindowTransform::Stretch).unwrap());
+        assert_eq!(
+            coordinates(unsafe { client_bounds(window.0).unwrap() }),
+            coordinates(physical)
+        );
+        assert!(!saved.toggle(WindowTransform::Stretch).unwrap());
         assert_eq!(
             coordinates(unsafe { client_bounds(window.0).unwrap() }),
             coordinates(original)
