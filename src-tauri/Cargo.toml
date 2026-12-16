@@ -1,6 +1,6 @@
 [package]
 name = "macro-toolbox"
-version = "6.10.1"
+version = "6.10.2"
 description = "MacroToolbox"
 authors = ["Facundo Fierro"]
 edition = "2021"

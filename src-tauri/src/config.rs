@@ -276,9 +276,8 @@ impl Game {
     }
 }
 
-/// A user script owned by a profile. It runs either when its hotkey is pressed (while the
-/// folder's app is focused) or when the folder's app is launched. The body is either inline
-/// code typed by the user or a path to a script file.
+/// A user script owned by a profile. Launch scripts run when the folder's app starts, or when
+/// MacroToolbox starts for an Any app folder. The body is inline code or a path to a script file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Script {
     pub id: String,
@@ -378,6 +377,12 @@ pub struct OverlayGroup {
 }
 
 impl Profile {
+    pub fn launch_scripts(&self) -> impl Iterator<Item = &Script> {
+        self.scripts.iter().filter(move |script| {
+            self.section_enabled("scripts") && script.enabled && script.trigger == "launch"
+        })
+    }
+
     pub fn section_enabled(&self, section: &str) -> bool {
         match section {
             "hotkeys" => !self.hotkeys_disabled,
