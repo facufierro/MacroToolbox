@@ -1,7 +1,17 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::config::Script;
+use crate::config::{Database, Game, Profile, Script};
+
+pub fn startup_scripts(db: &Database) -> impl Iterator<Item = (&Game, &Profile, &Script)> {
+    db.games.iter()
+        .filter(|game| crate::is_global_game_exe(&game.exe))
+        .flat_map(|game| {
+            game.profiles.iter()
+                .filter(move |profile| profile.armed && game.profile_enabled(profile))
+                .flat_map(move |profile| profile.launch_scripts().map(move |script| (game, profile, script)))
+        })
+}
 
 /// Interpreters to try, in order, when running a script. A configured path (from Settings)
 /// wins; otherwise fall back to `python` and then the Windows `py` launcher.
@@ -175,4 +185,43 @@ impl ScriptRuntime {
     }
     pub fn reap(&mut self) { self.jobs.retain(|_, process| process.job.has_processes()); }
     pub fn clear(&mut self) { self.jobs.clear(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn startup_selects_only_enabled_launch_scripts_in_armed_any_app_profiles() {
+        let launch = |id: &str| json!({"id": id, "trigger": "launch", "source": "code"});
+        let mut disabled = launch("disabled");
+        disabled["enabled"] = json!(false);
+        let mut hotkey = launch("hotkey");
+        hotkey["trigger"] = json!("hotkey");
+        let db: Database = serde_json::from_value(json!({
+            "version": crate::config::CURRENT_DB_VERSION,
+            "settings": crate::config::Settings::default(),
+            "scopes": [
+                {"id": "global", "name": "Global", "exe": "*", "subfolders": [
+                    {"id": "off", "name": "Off", "enabled": false}
+                ], "profiles": [
+                    {"id": "ready", "name": "Ready", "armed": true,
+                        "scripts": [launch("first"), disabled, hotkey, launch("second")]},
+                    {"id": "unarmed", "name": "Unarmed", "armed": false, "scripts": [launch("unarmed")]},
+                    {"id": "off", "name": "Off", "armed": true, "subfolder_id": "off", "scripts": [launch("off")]},
+                    {"id": "muted", "name": "Muted", "armed": true, "scripts_disabled": true,
+                        "scripts": [launch("muted")]}
+                ]},
+                {"id": "app", "name": "App", "exe": "app.exe", "profiles": [
+                    {"id": "app", "name": "App", "armed": true, "scripts": [launch("app")]}
+                ]}
+            ]
+        })).unwrap();
+
+        let selected: Vec<_> = startup_scripts(&db)
+            .map(|(game, profile, script)| (game.id.as_str(), profile.id.as_str(), script.id.as_str()))
+            .collect();
+        assert_eq!(selected, [("global", "ready", "first"), ("global", "ready", "second")]);
+    }
 }

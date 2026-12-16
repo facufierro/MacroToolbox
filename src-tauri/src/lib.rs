@@ -996,12 +996,37 @@ fn run_script_for_profile(app: &tauri::AppHandle, source: &runtime::ExecutionSco
     spawn_tracked_script(&state, &db.settings, script, &scope, &game.exe)
 }
 
+fn run_startup_scripts(app: &tauri::AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _access = state.db_access.lock().unwrap();
+    let db = config::load_db(&state.db_path)?;
+    for (game, profile, script) in scripts::startup_scripts(&db) {
+        if !state.runtime.lock().unwrap().enabled(&profile.id) { continue; }
+        let scope = runtime::ExecutionScope {
+            profile: profile.id.clone(),
+            section: "scripts".into(),
+            script_owner: profile.id.clone(),
+        };
+        if let Err(error) = spawn_tracked_script(&state, &db.settings, script, &scope, &game.exe) {
+            diagnostics::record(app, diagnostics::Level::Error, "Startup", format!("Could not start script {:?}: {error}", script.name));
+        }
+    }
+    Ok(())
+}
+
 fn start_overlay_listener(handle: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let listener = match tokio::net::TcpListener::bind(format!("127.0.0.1:{OVERLAY_PORT}")).await {
             Ok(l) => { eprintln!("[overlay] TCP listener bound on port {OVERLAY_PORT}"); l }
             Err(e) => { eprintln!("[overlay] TCP bind FAILED: {e}"); return; }
         };
+        // Run once per MacroToolbox process, with the script API ready to accept connections.
+        let startup_app = handle.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(error) = run_startup_scripts(&startup_app) {
+                diagnostics::record(&startup_app, diagnostics::Level::Error, "Startup", format!("Could not load startup scripts: {error}"));
+            }
+        });
         loop {
             if let Ok((mut stream, _)) = listener.accept().await {
                 use tokio::io::AsyncWriteExt;
