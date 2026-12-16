@@ -400,7 +400,7 @@ pub fn runtime_config(profiles: &[ProfileContext]) -> Result<String, String> {
         let mut data = json!({"id":profile.id, "name":profile.name, "target":ap.exe.trim(), "armed":profile.armed,
             "overlay":config::profile_has_overlay(ap.siblings, profile), "bindings":bindings, "events":events,
             "sections":{"hotkeys":!profile.hotkeys_disabled,"events":!profile.events_disabled,"scripts":!profile.scripts_disabled},
-            "launchScripts":profile.scripts.iter().filter(|script| !profile.scripts_disabled && script.enabled && script.trigger == "launch").map(|script| script.id.clone()).collect::<Vec<_>>()});
+            "launchScripts":profile.launch_scripts().map(|script| script.id.clone()).collect::<Vec<_>>()});
         let mut revisions = serde_json::Map::new();
         for section in ["hotkeys", "events", "scripts"] {
             let inputs: Vec<_> = data["bindings"].as_array().unwrap().iter()
