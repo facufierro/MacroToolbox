@@ -242,45 +242,147 @@ pub struct AppState {
 static DEBUG_LOG_STATE: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
 
 #[cfg(target_os = "windows")]
-static MOUSE_HOOK_EVENTS: OnceLock<std::sync::mpsc::SyncSender<(i32, i32)>> = OnceLock::new();
+static OVERLAY_MOUSE_THREAD: OnceLock<u32> = OnceLock::new();
 
 #[cfg(target_os = "windows")]
-fn is_physical_right_button_down(code: i32, message: u32, flags: u32) -> bool {
-    const LLMHF_INJECTED_FLAG: u32 = 0x0000_0001;
-    code >= 0
-        && message == winapi::um::winuser::WM_RBUTTONDOWN
-        && flags & LLMHF_INJECTED_FLAG == 0
+const WM_OVERLAY_MOUSE_VISIBILITY: u32 = winapi::um::winuser::WM_APP + 1;
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct MouseMessageSource {
+    device_type: u32,
+    origin: u32,
 }
 
 #[cfg(target_os = "windows")]
-unsafe extern "system" fn mouse_hook_proc(
-    code: i32,
-    wparam: usize,
-    lparam: isize,
-) -> isize {
-    use winapi::um::winuser::{CallNextHookEx, MSLLHOOKSTRUCT};
-    if code >= 0 {
-        let ms = &*(lparam as *const MSLLHOOKSTRUCT);
-        if is_physical_right_button_down(code, wparam as u32, ms.flags) {
-            if let Some(events) = MOUSE_HOOK_EVENTS.get() {
-                // A low-level hook blocks Windows' input queue until it returns. Never call
-                // WebView/Tauri APIs here; drop excess UI events instead of delaying input.
-                let _ = events.try_send((ms.pt.x, ms.pt.y));
+impl MouseMessageSource {
+    const TOUCHPAD: u32 = 0x10; // IMDT_TOUCHPAD
+    const HARDWARE: u32 = 1; // IMO_HARDWARE
+    const INJECTED: u32 = 2; // IMO_INJECTED
+    const SYSTEM: u32 = 4; // IMO_SYSTEM
+
+    fn is_physical(&self, has_device: bool) -> bool {
+        !matches!(self.origin, Self::INJECTED | Self::SYSTEM)
+            && (has_device || (self.device_type == Self::TOUCHPAD && self.origin == Self::HARDWARE))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_secondary_button_down(flags: u16, swapped: bool) -> bool {
+    use winapi::um::winuser::{RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN};
+    let secondary = if swapped { RI_MOUSE_LEFT_BUTTON_DOWN } else { RI_MOUSE_RIGHT_BUTTON_DOWN };
+    flags & secondary != 0
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn raw_secondary_button_down(input: winapi::um::winuser::HRAWINPUT) -> bool {
+    use std::mem::{size_of, zeroed};
+    use winapi::um::winuser::{
+        GetRawInputData, GetSystemMetrics, RAWINPUT, RAWINPUTHEADER, RID_INPUT,
+        RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RIM_TYPEMOUSE, SM_SWAPBUTTON,
+    };
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetCurrentInputMessageSource(source: *mut MouseMessageSource) -> i32;
+    }
+
+    let mut raw: RAWINPUT = zeroed();
+    let packet_size = size_of::<RAWINPUT>() as u32;
+    let mut size = packet_size;
+    let read = GetRawInputData(
+        input, RID_INPUT, (&mut raw as *mut RAWINPUT).cast(), &mut size,
+        size_of::<RAWINPUTHEADER>() as u32,
+    );
+    if read != packet_size || raw.header.dwType != RIM_TYPEMOUSE {
+        return false;
+    }
+    let flags = raw.data.mouse().usButtonFlags;
+    if flags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN) == 0
+        || !is_secondary_button_down(flags, GetSystemMetrics(SM_SWAPBUTTON) != 0)
+    {
+        return false;
+    }
+    let mut source = MouseMessageSource::default();
+    if GetCurrentInputMessageSource(&mut source) == 0 {
+        source = MouseMessageSource::default();
+    }
+    source.is_physical(!raw.header.hDevice.is_null())
+}
+
+#[cfg(target_os = "windows")]
+fn start_overlay_mouse_input(handle: tauri::AppHandle) {
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null_mut;
+    use winapi::um::processthreadsapi::GetCurrentThreadId;
+    use winapi::um::winuser::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HRAWINPUT,
+        HWND_MESSAGE, MSG, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE, RegisterRawInputDevices,
+        TranslateMessage, WM_INPUT,
+    };
+
+    let (clicks, pending_clicks) = std::sync::mpsc::sync_channel::<(i32, i32)>(16);
+    let (ready, thread_id) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
+        let _dpi = PhysicalCoordinates::enter().ok();
+        let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+        let window = CreateWindowExW(
+            0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0,
+            HWND_MESSAGE, null_mut(), null_mut(), null_mut(),
+        );
+        if window.is_null() {
+            eprintln!("[overlay] could not create raw input window: {}", std::io::Error::last_os_error());
+            return;
+        }
+        if ready.send(GetCurrentThreadId()).is_err() {
+            DestroyWindow(window);
+            return;
+        }
+
+        let set_registered = |register| {
+            let device = RAWINPUTDEVICE {
+                usUsagePage: 1, // Generic Desktop Controls
+                usUsage: 2, // Mouse
+                dwFlags: if register { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+                hwndTarget: if register { window } else { null_mut() },
+            };
+            if RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+                eprintln!("[overlay] could not change raw mouse registration: {}", std::io::Error::last_os_error());
+                return false;
+            }
+            true
+        };
+
+        // Read the overlay's click notifications asynchronously, outside the game's input path.
+        let mut registered = false;
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.hwnd.is_null() && msg.message == WM_OVERLAY_MOUSE_VISIBILITY {
+                let visible = msg.wParam != 0;
+                if registered != visible && set_registered(visible) {
+                    registered = visible;
+                }
+            } else if msg.hwnd == window && msg.message == WM_INPUT {
+                if registered && raw_secondary_button_down(msg.lParam as HRAWINPUT) {
+                    let _ = clicks.try_send((msg.pt.x, msg.pt.y));
+                }
+                DefWindowProcW(window, msg.message, msg.wParam, msg.lParam);
+            } else {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
         }
-    }
-    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
-}
+        if registered {
+            set_registered(false);
+        }
+        DestroyWindow(window);
+    });
+    let Ok(id) = thread_id.recv() else { return };
+    let _ = OVERLAY_MOUSE_THREAD.set(id);
 
-#[cfg(target_os = "windows")]
-fn start_mouse_hook(handle: tauri::AppHandle) {
-    use winapi::um::winuser::{SetWindowsHookExW, WH_MOUSE_LL};
-    let (events, pending_events) = std::sync::mpsc::sync_channel(16);
-    if MOUSE_HOOK_EVENTS.set(events).is_err() {
-        return;
-    }
     std::thread::spawn(move || {
-        while let Ok((x, y)) = pending_events.recv() {
+        while let Ok((x, y)) = pending_clicks.recv() {
             if let Some(overlay) = handle.get_webview_window("overlay") {
                 if overlay.is_visible().unwrap_or(false) {
                     if let Ok(position) = overlay.inner_position() {
@@ -290,28 +392,38 @@ fn start_mouse_hook(handle: tauri::AppHandle) {
             }
         }
     });
-    std::thread::spawn(|| unsafe {
-        use winapi::um::winuser::{GetMessageW, TranslateMessage, DispatchMessageW, MSG};
-        SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), std::ptr::null_mut(), 0);
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    });
 }
 
 #[cfg(all(test, target_os = "windows"))]
-mod mouse_hook_tests {
-    use super::is_physical_right_button_down;
-    use winapi::um::winuser::WM_RBUTTONDOWN;
+mod overlay_mouse_tests {
+    use super::{is_secondary_button_down, MouseMessageSource};
+    use winapi::um::winuser::{
+        RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL,
+    };
 
     #[test]
-    fn only_physical_right_button_down_is_forwarded() {
-        assert!(is_physical_right_button_down(0, WM_RBUTTONDOWN, 0));
-        assert!(!is_physical_right_button_down(-1, WM_RBUTTONDOWN, 0));
-        assert!(!is_physical_right_button_down(0, WM_RBUTTONDOWN, 1));
-        assert!(!is_physical_right_button_down(0, WM_RBUTTONDOWN + 1, 0));
+    fn forwards_secondary_presses_with_either_button_assignment() {
+        assert!(is_secondary_button_down(RI_MOUSE_RIGHT_BUTTON_DOWN, false));
+        assert!(is_secondary_button_down(RI_MOUSE_LEFT_BUTTON_DOWN, true));
+        assert!(!is_secondary_button_down(RI_MOUSE_LEFT_BUTTON_DOWN, false));
+        assert!(!is_secondary_button_down(RI_MOUSE_RIGHT_BUTTON_DOWN, true));
+        for flags in [0, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL] {
+            assert!(!is_secondary_button_down(flags, false));
+        }
+    }
+
+    #[test]
+    fn excludes_injected_clicks_and_accepts_hardware_touchpads_without_a_device_handle() {
+        assert!(MouseMessageSource::default().is_physical(true));
+        assert!(!MouseMessageSource::default().is_physical(false));
+        let touchpad = MouseMessageSource {
+            device_type: MouseMessageSource::TOUCHPAD,
+            origin: MouseMessageSource::HARDWARE,
+        };
+        assert!(touchpad.is_physical(false));
+        for origin in [MouseMessageSource::INJECTED, MouseMessageSource::SYSTEM] {
+            assert!(!MouseMessageSource { origin, ..touchpad }.is_physical(true));
+        }
     }
 }
 
@@ -616,7 +728,19 @@ fn set_overlay_visible(app: &tauri::AppHandle, visible: bool) {
     if let Some(window) = app.get_webview_window("overlay") {
         let is_visible = window.is_visible().unwrap_or(false);
         if visible != is_visible {
-            let _ = if visible { window.show() } else { window.hide() };
+            let result = if visible { window.show() } else { window.hide() };
+            #[cfg(target_os = "windows")]
+            if result.is_ok() {
+                if let Some(&thread_id) = OVERLAY_MOUSE_THREAD.get() {
+                    unsafe {
+                        winapi::um::winuser::PostThreadMessageW(
+                            thread_id, WM_OVERLAY_MOUSE_VISIBILITY, visible as usize, 0,
+                        );
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = result;
         }
     }
 }
@@ -1978,7 +2102,11 @@ fn start_watcher(handle: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Windows permits one raw mouse target per process. Tauri's device events are unused.
+    #[cfg(target_os = "windows")]
+    let builder = builder.device_event_filter(tauri::DeviceEventFilter::Always);
+    builder
         // Must be the first plugin: a second launch hands off to the running instance,
         // which just brings its window to the front instead of opening another copy.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -2170,10 +2298,10 @@ pub fn run() {
                 }
             }
 
+            #[cfg(target_os = "windows")]
+            start_overlay_mouse_input(app.handle().clone());
             start_overlay_listener(app.handle().clone());
             start_watcher(app.handle().clone());
-            #[cfg(target_os = "windows")]
-            start_mouse_hook(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
