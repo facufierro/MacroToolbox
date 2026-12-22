@@ -47,7 +47,7 @@ export default function OverlayApp() {
     void subscribe<[number, number]>("overlay-right-click", coordinates => {
       const [x, y] = coordinates;
       const scale = window.devicePixelRatio || 1;
-      // The native hook supplies physical pixels relative to the overlay client.
+      // The native input receiver supplies physical pixels relative to the overlay client.
       const cx = x / scale;
       const cy = y / scale;
       console.log("[overlay] right-click client=", x, y, "viewport=", cx, cy, "items=", itemEls.current.size);
